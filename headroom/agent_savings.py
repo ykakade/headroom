@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +203,93 @@ _PROFILES: dict[str, AgentSavingsProfile] = {
 }
 
 
+def known_savings_profiles() -> tuple[str, ...]:
+    """Names accepted by ``HEADROOM_SAVINGS_PROFILE``."""
+    return tuple(sorted(_PROFILES))
+
+
+# Profile knobs that request-time code reads from the process env instead of the
+# proxy config. A per-request profile has to override them there.
+_REQUEST_ENV_KEYS = (
+    "HEADROOM_DEDUPE",
+    "HEADROOM_LOSSLESS_THEN_LOSSY",
+    "HEADROOM_MIN_CHARS_FOR_BLOCK",
+    "HEADROOM_PROTECT_READS",
+    "HEADROOM_TOOL_SEARCH",
+)
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class RequestSavingsProfile:
+    """A profile bound to one request instead of the whole proxy process."""
+
+    name: str
+    # Env knob -> this profile's value, or None where the profile leaves it unset.
+    # Knobs the operator set explicitly are absent, so the operator still wins.
+    env: Mapping[str, str | None]
+
+    @classmethod
+    def resolve(cls, name: str, *, seeded_env_keys: frozenset[str]) -> RequestSavingsProfile:
+        """Build the request form of a named profile.
+
+        ``seeded_env_keys`` are the keys the proxy's own profile put in the env
+        at startup; every other key present there is an operator override.
+        """
+        profile_env = get_agent_savings_profile(name).proxy_env()
+        return cls(
+            name=name,
+            env={
+                key: profile_env.get(key)
+                for key in _REQUEST_ENV_KEYS
+                if key not in os.environ or key in seeded_env_keys
+            },
+        )
+
+
+_request_savings_profile: ContextVar[RequestSavingsProfile | None] = ContextVar(
+    "headroom_request_savings_profile", default=None
+)
+
+
+def request_savings_profile() -> RequestSavingsProfile | None:
+    """Profile bound to the current request, or ``None`` for the proxy's own."""
+    return _request_savings_profile.get()
+
+
+@contextmanager
+def use_request_savings_profile(profile: RequestSavingsProfile | None) -> Iterator[None]:
+    """Bind ``profile`` for the enclosed block."""
+    token = _request_savings_profile.set(profile)
+    try:
+        yield
+    finally:
+        _request_savings_profile.reset(token)
+
+
+def keep_request_savings_profile(fn: Callable[[], _T]) -> Callable[[], _T]:
+    """Make ``fn`` run under the caller's profile when another task runs it later."""
+    profile = request_savings_profile()
+    if profile is None:
+        return fn
+
+    def bound() -> _T:
+        with use_request_savings_profile(profile):
+            return fn()
+
+    return bound
+
+
+def savings_env(key: str, default: str = "") -> str:
+    """Read a profile-seeded env knob, honoring the request's own profile."""
+    profile = request_savings_profile()
+    if profile is not None and key in profile.env:
+        value = profile.env[key]
+        return default if value is None else value
+    return os.environ.get(key, default)
+
+
 def get_agent_savings_profile(name: str | None = None) -> AgentSavingsProfile:
     """Return a named agent savings profile.
 
@@ -290,10 +379,16 @@ def proxy_pipeline_kwargs(config: object) -> dict[str, object]:
 
     The proxy has provider-specific handlers, but the accuracy-sensitive
     compression knobs should be consistent across Claude, Codex, and Cursor.
+    A profile bound to the current request replaces the config's profile.
     """
 
     kwargs: dict[str, object] = {}
-    profile_name = getattr(config, "savings_profile", None)
+    request_profile = request_savings_profile()
+    profile_name = (
+        request_profile.name
+        if request_profile is not None
+        else getattr(config, "savings_profile", None)
+    )
     if profile_name:
         profile = get_agent_savings_profile(str(profile_name))
         kwargs.update(
@@ -378,7 +473,7 @@ def proxy_pipeline_kwargs(config: object) -> dict[str, object]:
     # a 500-char floor buckets most of them as "small" (skipped). Env-gated so it
     # only changes behavior when explicitly set; lossless folding has no floor and
     # is unaffected.
-    _min_chars_block = os.environ.get("HEADROOM_MIN_CHARS_FOR_BLOCK")
+    _min_chars_block = savings_env("HEADROOM_MIN_CHARS_FOR_BLOCK")
     if _min_chars_block:
         try:
             kwargs["min_chars_for_block_compression"] = int(_min_chars_block)

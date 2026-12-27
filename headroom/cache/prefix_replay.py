@@ -39,6 +39,8 @@ from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
+from headroom.agent_savings import request_savings_profile
+
 from .compression_store import pin_request_entries
 
 logger = logging.getLogger(__name__)
@@ -183,6 +185,9 @@ def replay_scope(tenant: str, pipeline: str, model: str, kwargs: Mapping[str, An
     an object address).
     """
     settings = sorted((k, repr(v)) for k, v in kwargs.items() if k != "token_counter")
+    profile = request_savings_profile()
+    if profile is not None:
+        settings.append(("savings_profile", profile.name))
     return repr((tenant, pipeline, model, settings))
 
 

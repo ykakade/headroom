@@ -17,6 +17,7 @@ from headroom.memory import qdrant_env
 from headroom.providers.registry import ProviderApiOverrides
 from headroom.proxy.buffered_ccr_response import DEFAULT_BUFFERED_CCR_GRACE_SECONDS
 from headroom.proxy.model_router import ModelRouterConfig
+from headroom.proxy.savings_profile_rules import SavingsProfileRule
 from headroom.rollout import RolloutSnapshot, resolve_rollout
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,10 @@ class ProxyConfig:
     # Named savings policy shared across Claude/Codex/Cursor proxy handlers.
     # CLI/env: HEADROOM_SAVINGS_PROFILE=agent-90.
     savings_profile: str | None = None
+    # Ordered rules that pick another profile for matching requests, by API key
+    # or header. Holds key digests only, never a key.
+    # Env: HEADROOM_SAVINGS_PROFILE_RULES (JSON array).
+    savings_profile_rules: tuple[SavingsProfileRule, ...] = ()
     target_ratio: float | None = None
     compress_system_messages: bool | None = None
     protect_recent: int | None = None

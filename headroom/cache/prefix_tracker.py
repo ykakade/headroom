@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from headroom.agent_savings import request_savings_profile
 from headroom.cache.memory_budget import approx_bytes, budget_bytes, count_limit
 
 if TYPE_CHECKING:
@@ -2351,6 +2352,11 @@ class SessionTrackerStore:
 
         system_content = json.dumps(system_parts, ensure_ascii=False, separators=(",", ":"))
         key = f"{model}:{system_content}"
+        # Two clients can share a system prompt but not a savings profile. One
+        # must not replay the prefix the other compressed.
+        profile = request_savings_profile()
+        if profile is not None:
+            key = f"{profile.name}:{key}"
         return hashlib.md5(key.encode()).hexdigest()[:16]  # nosec B324
 
     def _maybe_cleanup(self) -> None:

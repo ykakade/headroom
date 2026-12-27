@@ -1656,6 +1656,10 @@ def proxy(
         qdrant_overrides["memory_qdrant_api_key"] = memory_qdrant_api_key
 
     from headroom.config import resolve_omlx_target_api_url
+    from headroom.proxy.savings_profile_rules import (
+        SAVINGS_PROFILE_RULES_ENV,
+        parse_savings_profile_rules,
+    )
 
     config = ProxyConfig(
         host=host,
@@ -1692,6 +1696,9 @@ def proxy(
         tool_profiles=_parse_tool_profiles([]) or None,
         smart_crusher_with_compaction=_get_env_bool_optional("HEADROOM_SMART_CRUSHER_COMPACTION"),
         savings_profile=os.environ.get("HEADROOM_SAVINGS_PROFILE") or "coding",
+        savings_profile_rules=parse_savings_profile_rules(
+            os.environ.get(SAVINGS_PROFILE_RULES_ENV)
+        ),
         target_ratio=target_ratio,
         compress_system_messages=_get_env_bool_optional("HEADROOM_COMPRESS_SYSTEM_MESSAGES"),
         protect_recent=_get_env_int_optional("HEADROOM_PROTECT_RECENT"),

@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 import httpx
 
-from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.agent_savings import proxy_pipeline_kwargs, savings_env
 from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
@@ -4001,7 +4001,7 @@ class AnthropicHandlerMixin:
                     )
                     is None
                 )
-                and os.environ.get("HEADROOM_TOOL_SEARCH", "1").strip().lower()
+                and savings_env("HEADROOM_TOOL_SEARCH", "1").strip().lower()
                 in ("1", "true", "yes", "on", "auto")
             ):
                 from headroom.proxy.helpers import inject_tool_search_deferral

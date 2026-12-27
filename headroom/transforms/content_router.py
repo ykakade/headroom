@@ -57,6 +57,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from headroom.agent_savings import request_savings_profile, savings_env
 from headroom.ccr_files import FileRetrieval
 
 from ..cache.compression_store import admit_deferred, defer_writes, without_pins
@@ -724,7 +725,7 @@ def read_protection_enabled() -> bool:
     Shared by every request path (chat/Anthropic ``ContentRouter.apply`` and the
     OpenAI Responses units path) so the flag means the same thing everywhere.
     """
-    return os.environ.get("HEADROOM_PROTECT_READS", "0").strip().lower() not in (
+    return savings_env("HEADROOM_PROTECT_READS", "0").strip().lower() not in (
         "0",
         "",
         "false",
@@ -2506,7 +2507,10 @@ def _config_namespace(config: Any) -> str:
     # HEADROOM_LOSSLESS_THEN_LOSSY) into instance state outside its config;
     # every HEADROOM_* setting is part of the digest, so changing any of them
     # starts a fresh namespace rather than serving output made under another.
-    settings = sorted((k, v) for k, v in os.environ.items() if k.startswith("HEADROOM_"))
+    # A request profile's router reads some of them from the profile instead.
+    request_profile = request_savings_profile()
+    env = {**os.environ, **(request_profile.env if request_profile is not None else {})}
+    settings = sorted((k, v) for k, v in env.items() if k.startswith("HEADROOM_"))
     # Kompress-lite's rules live in files, so their digest (not just the
     # HEADROOM_LITE_RULES path above) decides the namespace: editing a rule
     # never serves output made under the old rules.
@@ -3747,10 +3751,9 @@ class ContentRouter(Transform):
         # against lossless folds and CCR-recoverable forms alike. (This comment
         # previously claimed "lossless mode only", which reads as "inert in your
         # config" to anyone auditing why dedup never fired.)
-        self._cross_turn_dedup_enabled: bool = (
-            self.config.enable_cross_turn_dedup
-            or os.environ.get("HEADROOM_DEDUPE", "").strip().lower() in ("1", "true", "yes", "on")
-        )
+        self._cross_turn_dedup_enabled: bool = self.config.enable_cross_turn_dedup or savings_env(
+            "HEADROOM_DEDUPE"
+        ).strip().lower() in ("1", "true", "yes", "on")
         # EXPERIMENT (HEADROOM_EXPERIMENTAL_READ_KEEP_RATIO): file reads are
         # protected verbatim by default so the agent keeps exact bytes to patch.
         # This probe instead LIGHTLY lossy-compresses a protected read with
@@ -3765,8 +3768,8 @@ class ContentRouter(Transform):
             self._exp_read_keep_ratio = 0.0
         # Lossless-then-lossy. Config field OR env HEADROOM_LOSSLESS_THEN_LOSSY.
         # Only takes effect in lossy mode (STAGE 0 guards on `not config.lossless`).
-        self._lossless_then_lossy: bool = self.config.lossless_then_lossy or os.environ.get(
-            "HEADROOM_LOSSLESS_THEN_LOSSY", ""
+        self._lossless_then_lossy: bool = self.config.lossless_then_lossy or savings_env(
+            "HEADROOM_LOSSLESS_THEN_LOSSY"
         ).strip().lower() in ("1", "true", "yes", "on")
         # Lossless-then-lossy gate: keep the lossy chain only if it saves at least
         # this fraction MORE than the fold. Env override

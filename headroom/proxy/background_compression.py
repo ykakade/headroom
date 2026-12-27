@@ -31,6 +31,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from headroom.agent_savings import keep_request_savings_profile
+
 logger = logging.getLogger(__name__)
 
 
@@ -80,7 +82,8 @@ class BackgroundCompressor:
         # atomic against another enqueue of the same key.
         self._pending.add(key)
         try:
-            self._queue.put_nowait(_Job(key, compress, store))
+            # The drain task runs jobs outside the request's context.
+            self._queue.put_nowait(_Job(key, keep_request_savings_profile(compress), store))
         except asyncio.QueueFull:
             self._pending.discard(key)
             self._dropped += 1

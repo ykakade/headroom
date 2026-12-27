@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
 import httpx
 
-from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.agent_savings import proxy_pipeline_kwargs, request_savings_profile
 from headroom.cache.prefix_replay import (
     memo_tenant,
     prefix_replay_enabled,
@@ -953,6 +953,9 @@ def _openai_responses_unit_cache_key(
         "target_ratio": target_ratio,
         "text_sha256": text_hash,
     }
+    profile = request_savings_profile()
+    if profile is not None:
+        key_payload["savings_profile"] = profile.name
     serialized = json.dumps(key_payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
@@ -11893,6 +11896,10 @@ class OpenAIHandlerMixin:
         cache = getattr(self, "_compress_pipeline_cache", None)
         if cache is None:
             cache = self._compress_pipeline_cache = {}
+        profile = request_savings_profile()
+        if profile is not None:
+            # ``openai_pipeline`` below is this profile's, so its derivatives are too.
+            key = f"{key}@{profile.name}"
         cached = cache.get(key)
         if cached is not None:
             return cached

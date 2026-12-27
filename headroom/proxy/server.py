@@ -71,7 +71,14 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from headroom._version import __version__
-from headroom.agent_savings import DEFAULT_PROFILE, proxy_pipeline_kwargs
+from headroom.agent_savings import (
+    DEFAULT_PROFILE,
+    RequestSavingsProfile,
+    get_agent_savings_profile,
+    proxy_pipeline_kwargs,
+    request_savings_profile,
+    use_request_savings_profile,
+)
 from headroom.cache.compression_feedback import get_compression_feedback
 from headroom.cache.compression_store import format_retrieval_miss_detail, get_compression_store
 from headroom.ccr import (
@@ -217,6 +224,13 @@ from headroom.proxy.rate_limiter import TokenBucketRateLimiter
 from headroom.proxy.readiness import ReadinessGate, gateway_mode
 from headroom.proxy.request_body_limit import RequestBodyLimitMiddleware
 from headroom.proxy.request_logger import RequestLogger
+from headroom.proxy.savings_profile_rules import (
+    SAVINGS_PROFILE_RULES_ENV,
+    SavingsProfileMiddleware,
+    SavingsProfileRule,
+    SavingsProfileSelector,
+    parse_savings_profile_rules,
+)
 from headroom.proxy.savings_tracker import LITELLM_AVAILABLE
 from headroom.proxy.semantic_cache import SemanticCache
 from headroom.proxy.ssl_context import (
@@ -1454,20 +1468,7 @@ class HeadroomProxy(
             else config.disable_kompress_openai
         )
 
-        def _router_config_for(kompress_disabled: bool) -> ContentRouterConfig:
-            if kompress_disabled == base_kompress_disabled:
-                return router_config
-            return replace(router_config, enable_kompress=not kompress_disabled)
-
         cache_aligner = CacheAligner(CacheAlignerConfig(enabled=False))
-        anthropic_router = ContentRouter(
-            _router_config_for(anthropic_kompress_disabled), observer=self.metrics
-        )
-        openai_router = (
-            anthropic_router
-            if openai_kompress_disabled == anthropic_kompress_disabled
-            else ContentRouter(_router_config_for(openai_kompress_disabled), observer=self.metrics)
-        )
         self._code_aware_status = "lazy" if config.code_aware_enabled else "disabled"
 
         _intercept_prefix: list = []
@@ -1477,14 +1478,71 @@ class HeadroomProxy(
 
             _intercept_prefix = [ToolResultInterceptorTransform()]
 
-        self.anthropic_pipeline = TransformPipeline(
-            transforms=[*_intercept_prefix, cache_aligner, anthropic_router],
-            provider=self.anthropic_provider,
-        )
-        self.openai_pipeline = TransformPipeline(
-            transforms=[*_intercept_prefix, cache_aligner, openai_router],
-            provider=self.openai_provider,
-        )
+        def _build_pipelines(
+            base_config: ContentRouterConfig,
+        ) -> tuple[TransformPipeline, TransformPipeline]:
+            def _router(kompress_disabled: bool) -> ContentRouter:
+                provider_config = (
+                    base_config
+                    if kompress_disabled == base_kompress_disabled
+                    else replace(base_config, enable_kompress=not kompress_disabled)
+                )
+                return ContentRouter(provider_config, observer=self.metrics)
+
+            anthropic_router = _router(anthropic_kompress_disabled)
+            openai_router = (
+                anthropic_router
+                if openai_kompress_disabled == anthropic_kompress_disabled
+                else _router(openai_kompress_disabled)
+            )
+            return (
+                TransformPipeline(
+                    transforms=[*_intercept_prefix, cache_aligner, anthropic_router],
+                    provider=self.anthropic_provider,
+                ),
+                TransformPipeline(
+                    transforms=[*_intercept_prefix, cache_aligner, openai_router],
+                    provider=self.openai_provider,
+                ),
+            )
+
+        self.anthropic_pipeline, self.openai_pipeline = _build_pipelines(router_config)
+
+        # Per-request savings profiles. A router fixes part of its profile when
+        # it is built, and its result cache is not keyed by profile, so each
+        # profile a rule can select gets its own pipelines.
+        self.savings_profile_selector: SavingsProfileSelector | None = None
+        self._profile_pipelines: dict[str, tuple[TransformPipeline, TransformPipeline]] = {}
+        request_profiles: dict[str, RequestSavingsProfile] = {}
+        if config.savings_profile_rules:
+            own_profile = (
+                get_agent_savings_profile(config.savings_profile).name
+                if config.savings_profile
+                else None
+            )
+            for name in sorted({rule.profile for rule in config.savings_profile_rules}):
+                if name != own_profile:
+                    request_profiles[name] = RequestSavingsProfile.resolve(
+                        name, seeded_env_keys=config.profile_seeded_env_keys
+                    )
+            self.savings_profile_selector = SavingsProfileSelector(
+                config.savings_profile_rules, request_profiles
+            )
+        for profile in request_profiles.values():
+            with use_request_savings_profile(profile):
+                request_kwargs = proxy_pipeline_kwargs(config)
+                self._profile_pipelines[profile.name] = _build_pipelines(
+                    replace(
+                        router_config,
+                        smart_crusher_max_items_after_crush=cast(
+                            int | None, request_kwargs.get("max_items_after_crush")
+                        ),
+                        smart_crusher_with_compaction=cast(
+                            bool, request_kwargs.get("smart_crusher_with_compaction", True)
+                        ),
+                        skip_user_messages=not request_kwargs.get("compress_user_messages"),
+                    )
+                )
         # Build the DEFAULT /v1/compress pipeline now, not on first request.
         # It is a ContentRouter derived from `openai_router` (marker-free), so
         # a lazy build would land inside the bounded compression executor on a
@@ -1494,7 +1552,9 @@ class HeadroomProxy(
         # (`_eager_preload_transforms`). Never fatal: on failure the handler
         # falls back to the original lazy path.
         try:
-            self._no_ccr_pipeline()
+            for request_profile in (None, *request_profiles.values()):
+                with use_request_savings_profile(request_profile):
+                    self._no_ccr_pipeline()
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug(
                 "Eager /v1/compress pipeline build failed (%s); deferring to first request",
@@ -2272,6 +2332,33 @@ class HeadroomProxy(
             self._compression_cache_last_seen[session_id] = now
             return cache
 
+    # Class-level default for partially constructed instances.
+    _profile_pipelines: dict[str, tuple[TransformPipeline, TransformPipeline]] = {}
+
+    @property
+    def anthropic_pipeline(self) -> TransformPipeline:
+        """Anthropic pipeline for the current request's savings profile."""
+        profile = request_savings_profile()
+        if profile is not None and profile.name in self._profile_pipelines:
+            return self._profile_pipelines[profile.name][0]
+        return self._anthropic_pipeline
+
+    @anthropic_pipeline.setter
+    def anthropic_pipeline(self, pipeline: TransformPipeline) -> None:
+        self._anthropic_pipeline = pipeline
+
+    @property
+    def openai_pipeline(self) -> TransformPipeline:
+        """OpenAI-shaped pipeline for the current request's savings profile."""
+        profile = request_savings_profile()
+        if profile is not None and profile.name in self._profile_pipelines:
+            return self._profile_pipelines[profile.name][1]
+        return self._openai_pipeline
+
+    @openai_pipeline.setter
+    def openai_pipeline(self, pipeline: TransformPipeline) -> None:
+        self._openai_pipeline = pipeline
+
     def _eager_preload_transforms(self) -> tuple[dict[str, str], list[dict[str, str]]]:
         """Eagerly load every compressor/parser/detector once (dedup by ``id()``).
 
@@ -2289,7 +2376,13 @@ class HeadroomProxy(
         # them via the two request pipelines — warm them explicitly or the
         # first gateway request still pays the compressor load.
         derived_pipelines = list(getattr(self, "_compress_pipeline_cache", {}).values())
-        for pipeline in (self.anthropic_pipeline, self.openai_pipeline, *derived_pipelines):
+        profile_pipelines = [p for pair in self._profile_pipelines.values() for p in pair]
+        for pipeline in (
+            self.anthropic_pipeline,
+            self.openai_pipeline,
+            *profile_pipelines,
+            *derived_pipelines,
+        ):
             for transform in pipeline.transforms:
                 if id(transform) in seen_transform_ids:
                     continue
@@ -2594,6 +2687,8 @@ class HeadroomProxy(
             )
         except Exception:  # never let a banner line block startup
             logger.debug("effective savings-profile banner skipped", exc_info=True)
+        for _rule in self.config.savings_profile_rules:
+            logger.info("Savings profile rule: %s -> %s", _rule.name, _rule.profile)
         logger.info(f"Caching: {'ENABLED' if self.config.cache_enabled else 'DISABLED'}")
         logger.info(f"Rate Limiting: {'ENABLED' if self.config.rate_limit_enabled else 'DISABLED'}")
         logger.info(
@@ -5040,6 +5135,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # declared oversize Content-Length is refused before any body is read.
     app.add_middleware(RequestBodyLimitMiddleware)
 
+    # Outside the extensions, so a rule sees the key the client sent and not one
+    # an extension minted; inside the gate, so it never sees the proxy token.
+    if proxy.savings_profile_selector is not None:
+        app.add_middleware(SavingsProfileMiddleware, selector=proxy.savings_profile_selector)
+
     # Delegates so the HTTP gate and WebSocketAuthMiddleware read a credential
     # by exactly one rule; they guard the same token on two transports.
     _extract_proxy_token = read_proxy_token
@@ -6452,6 +6552,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             ),
             "force_kompress": bool(profile_kwargs.get("force_kompress", False)),
             "accuracy_guard": config.accuracy_guard,
+            **(
+                {"savings_profile_rules": proxy.savings_profile_selector.snapshot()}
+                if proxy.savings_profile_selector is not None
+                else {}
+            ),
         }
 
     async def _get_cached_stats_payload() -> dict[str, Any]:
@@ -7413,6 +7518,11 @@ def _proxy_config_from_env() -> ProxyConfig:
                 values["rollout"] = RolloutSnapshot.from_internal_dict(rollout_value)
             if "profile_seeded_env_keys" in values:
                 values["profile_seeded_env_keys"] = frozenset(values["profile_seeded_env_keys"])
+            if "savings_profile_rules" in values:
+                values["savings_profile_rules"] = tuple(
+                    SavingsProfileRule.from_payload(rule)
+                    for rule in values["savings_profile_rules"]
+                )
             return ProxyConfig(**values)
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             logger.warning(
@@ -7494,6 +7604,9 @@ def _proxy_config_from_env() -> ProxyConfig:
         # posture (compress_user, protect_recent, min_tokens). HEADROOM_SAVINGS_PROFILE
         # overrides.
         savings_profile=os.environ.get("HEADROOM_SAVINGS_PROFILE") or "coding",
+        savings_profile_rules=parse_savings_profile_rules(
+            os.environ.get(SAVINGS_PROFILE_RULES_ENV)
+        ),
         compress_user_messages=_get_env_optional_bool("HEADROOM_COMPRESS_USER_MESSAGES"),
         read_maturation=rollout.is_enabled("read_maturation"),
         read_maturation_quiesce_turns=_get_env_int("HEADROOM_READ_MATURATION_QUIESCE_TURNS", 5),
@@ -7522,6 +7635,10 @@ def create_app_from_env() -> FastAPI:
     presets.log_active_preset()
     seeded_env_keys = seed_proxy_env_defaults()
     config = _proxy_config_from_env()
+    if config.savings_profile_rules and "HEADROOM_COMPRESS_USER_MESSAGES" in seeded_env_keys:
+        # Seeded just above by the proxy's own profile, not set by the operator:
+        # left on the config it would override every profile a rule selects.
+        config.compress_user_messages = None
     # HEADROOM_STATELESS (or a stateless preset) must also stop file logging.
     from headroom.paths import process_is_stateless
 
@@ -8441,6 +8558,9 @@ if __name__ == "__main__":
             else _get_env_optional_bool("HEADROOM_COMPRESS_USER_MESSAGES")
         ),
         savings_profile=os.environ.get("HEADROOM_SAVINGS_PROFILE") or "coding",
+        savings_profile_rules=parse_savings_profile_rules(
+            os.environ.get(SAVINGS_PROFILE_RULES_ENV)
+        ),
         # Default 0.4 keep-ratio so the Kompress text (prose/code) path compresses
         # meaningfully out of the box; HEADROOM_TARGET_RATIO overrides.
         target_ratio=(
