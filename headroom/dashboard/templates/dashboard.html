@@ -247,6 +247,28 @@
                     </section>
                 </div>
 
+                <!-- MCP activity: shared across MCP processes, so not a current-process counter -->
+                <template x-if="mcpActivity">
+                    <section data-testid="mcp-activity" class="bg-surface rounded-lg p-4 border border-border mb-6">
+                        <h3 class="text-sm font-medium text-gray-300">MCP activity · last 2 hours</h3>
+                        <p class="mt-1 mb-3 text-xs text-gray-500">Counts cover all MCP processes sharing this workspace and can span a proxy restart.</p>
+                        <dl class="grid grid-cols-3 items-end gap-4">
+                            <div>
+                                <dt class="text-xs text-gray-500">Compressions</dt>
+                                <dd data-testid="mcp-compressions" class="mt-1 text-2xl font-light tabular-nums" x-text="formatNumber(mcpActivity?.compressions || 0)"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Tokens removed</dt>
+                                <dd data-testid="mcp-tokens-removed" class="mt-1 text-2xl font-light tabular-nums" x-text="formatNumber(mcpActivity?.tokens_removed || 0)"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Retrievals</dt>
+                                <dd data-testid="mcp-retrievals" class="mt-1 text-2xl font-light tabular-nums" x-text="formatNumber(mcpActivity?.retrievals || 0)"></dd>
+                            </div>
+                        </dl>
+                    </section>
+                </template>
+
                 <!-- Session Optimization -->
                 <div data-testid="session-optimization" class="grid grid-cols-1 gap-4 mb-6 md:grid-cols-2 lg:grid-cols-3">
                     <!-- Token Savings (%) -->
@@ -2793,6 +2815,16 @@
                     link.click();
                     link.remove();
                     window.URL.revokeObjectURL(url);
+                },
+
+                // --- MCP Activity ---
+
+                // Null hides the panel: counters missing, malformed or all zero.
+                get mcpActivity() {
+                    const mcp = this.stats.summary?.mcp;
+                    const counts = [mcp?.compressions, mcp?.tokens_removed, mcp?.retrievals];
+                    const valid = counts.every(n => Number.isSafeInteger(n) && n >= 0);
+                    return valid && counts.some(n => n > 0) ? mcp : null;
                 },
 
                 // --- Prefix Cache ---
